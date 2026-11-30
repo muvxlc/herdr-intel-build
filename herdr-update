@@ -1,0 +1,88 @@
+#!/bin/bash
+set -euo pipefail
+
+die() { printf 'herdr-update: %s\n' "$*" >&2; exit 1; }
+
+case "${1:-}" in
+  '') check_only=false ;;
+  --check) check_only=true ;;
+  *) die 'Usage: herdr-update [--check]' ;;
+esac
+[[ $# -le 1 ]] || die 'Usage: herdr-update [--check]'
+[[ "$(uname -s) $(uname -m)" == 'Darwin x86_64' ]] || die 'Requires an Intel Mac.'
+
+repo=muvxlc/herdr-intel-build
+zip=Herdr-macos-x86_64.zip
+apps=${HERDR_APPLICATIONS_DIR:-$HOME/Applications}
+app="$apps/Herdr.app"
+bin=Contents/MacOS/Herdr
+plist=Contents/Info.plist
+
+download() { curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 180 --proto '=https' --proto-redir '=https' "$@"; }
+
+if $check_only; then
+  work=$(mktemp -d "${TMPDIR:-/tmp}/herdr-update.XXXXXXXX")
+else
+  mkdir -p "$apps"
+  work="$apps/.herdr-update"
+  mkdir "$work" || die "Cannot lock $work. Check whether another update is running."
+fi
+cleanup() {
+  if [[ -e "$work/previous.app" && ! -e "$app" ]]; then
+    if ! mv "$work/previous.app" "$app"; then
+      printf 'herdr-update: Recover the previous bundle from %s/previous.app\n' "$work" >&2
+      return 1
+    fi
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+tag=$(download "https://api.github.com/repos/$repo/releases/latest" | /usr/bin/jq -er '.tag_name')
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Unexpected release tag.'
+version=${tag#v}
+
+if ! $check_only && [[ -e "$app" || -L "$app" ]]; then
+  [[ ! -L "$app" && -x "$app/$bin" ]] || die "Unexpected bundle at $app."
+  [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/$plist")" == dev.herdr.app ]] || die "Unexpected app identifier at $app."
+  current=$("$app/$bin" --version)
+  current=${current#herdr-app }
+  [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Unexpected installed version.'
+  if ! /usr/bin/jq -en --arg installed "$current" --arg offered "$version" \
+    '($installed | split(".") | map(tonumber)) < ($offered | split(".") | map(tonumber))' > /dev/null; then
+    printf 'Herdr %s is already installed. Latest published Intel build: %s.\n' "$current" "$version"
+    exit 0
+  fi
+fi
+
+base="https://github.com/$repo/releases/download/$tag"
+download "$base/$zip" -o "$work/$zip"
+checksum=$(download "$base/$zip.sha256")
+[[ "$checksum" =~ ^([0-9a-f]{64})[[:space:]]+Herdr-macos-x86_64\.zip$ ]] || die 'Unexpected checksum file.'
+expected=${BASH_REMATCH[1]}
+actual=$(/usr/bin/shasum -a 256 "$work/$zip")
+[[ "${actual%% *}" == "$expected" ]] || die 'SHA-256 mismatch.'
+
+/usr/bin/ditto -x -k "$work/$zip" "$work/unpacked"
+candidate="$work/unpacked/Herdr.app"
+[[ -d "$candidate" && ! -L "$candidate" && -x "$candidate/$bin" && ! -L "$candidate/$bin" ]] || die 'Unexpected app layout in download.'
+/usr/bin/codesign --verify --deep --strict "$candidate"
+[[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$candidate/$plist")" == dev.herdr.app ]] || die 'Unexpected app identifier in download.'
+[[ "$(/usr/bin/lipo -archs "$candidate/$bin")" == x86_64 ]] || die 'Download is not Intel x86_64.'
+[[ "$("$candidate/$bin" --version)" == "herdr-app $version" ]] || die 'App version does not match the release tag.'
+
+if $check_only; then
+  printf 'Verified Intel Herdr %s.\n' "$version"
+  exit 0
+fi
+
+if /bin/ps -axo comm= | /usr/bin/awk -v executable="$app/$bin" '$0 == executable { found = 1 } END { exit !found }'; then
+  die 'Quit Herdr App with Command-Q, then run herdr-update again.'
+fi
+if [[ -e "$app" ]]; then
+  mv "$app" "$work/previous.app"
+fi
+mv "$candidate" "$app"
+printf 'Installed Herdr %s at %s\n' "$version" "$app"
