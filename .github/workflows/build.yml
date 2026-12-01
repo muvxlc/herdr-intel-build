@@ -49,14 +49,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: publisher
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           repository: herdrdev/herdr-app
           ref: refs/tags/${{ needs.discover.outputs.tag }}
+          path: upstream
           submodules: recursive
           persist-credentials: false
 
       - id: pins
         name: Read Rust and Zig versions from the selected tag
         shell: bash
+        working-directory: upstream
         run: |
           version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
           [[ "v$version" == "$UPSTREAM_TAG" ]]
@@ -75,9 +82,12 @@ jobs:
 
       - name: Build, verify and archive the app
         shell: bash
+        working-directory: upstream
         run: |
           [[ "$(uname -m)" == x86_64 ]]
+          git apply "$GITHUB_WORKSPACE/publisher/patches/herdr-intel-updates.patch"
           export CARGO_TARGET_DIR="$PWD/target"
+          export HERDR_INTEL_UPDATES=1
           unset HERDR_APP_RELEASE
           bash scripts/install-macos
           git diff --exit-code -- Cargo.lock
@@ -91,6 +101,7 @@ jobs:
           /usr/bin/plutil -remove LSEnvironment "$plist"
           /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$plist"
           /usr/bin/plutil -replace CFBundleVersion -string "$version" "$plist"
+          [[ "$(/usr/bin/plutil -extract HerdrIntelUpdates raw -o - "$plist")" == 1 ]]
           codesign --force --sign - "$app"
           codesign --verify --strict "$app"
           [[ "$(lipo -archs "$bin")" == x86_64 ]]

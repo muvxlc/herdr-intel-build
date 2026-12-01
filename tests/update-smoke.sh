@@ -32,6 +32,10 @@ curl() {
 }
 export -f curl
 
+# Real Herdr windows may be open while this fixture runs in a separate directory.
+ps() { printf '%-16s\n' herdr; }
+export -f ps
+
 bash ./herdr-update --check
 [[ ! -e "$HERDR_APPLICATIONS_DIR" ]]
 if output=$(FIXTURE_BAD_HASH=1 bash ./herdr-update 2>&1); then
@@ -48,11 +52,10 @@ installed="$HERDR_APPLICATIONS_DIR/Herdr.app/Contents/MacOS/Herdr"
 printf '#!/bin/bash\nprintf "herdr-app 0.0.0\\n"\n' > "$FIXTURE_DIR/old-herdr"
 chmod +x "$FIXTURE_DIR/old-herdr"
 mv "$FIXTURE_DIR/old-herdr" "$installed"
-ps() { printf '%s\n' Herdr herdr; }
-export -f ps
+ps() { printf '%-16s\n' Herdr herdr; }
 [[ "$(FIXTURE_NO_ZIP=1 bash ./herdr-update --auto)" == *'Update deferred.'* ]]
 [[ "$("$installed" --version)" == 'herdr-app 0.0.0' ]]
-ps() { printf '%s\n' herdr; }
+ps() { printf '%-16s\n' herdr; }
 if FIXTURE_BAD_HASH=1 bash ./herdr-update; then
   printf 'Corrupt update was accepted for an existing app\n' >&2
   exit 1

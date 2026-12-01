@@ -24,7 +24,7 @@ download() { curl --fail --silent --show-error --location --retry 2 --connect-ti
 require_closed_app() {
   local processes
   processes=$(ps -axo ucomm=) || die 'Unable to inspect running processes.'
-  if /usr/bin/grep -Fxq -- Herdr <<< "$processes"; then
+  if /usr/bin/awk '$1 == "Herdr" && NF == 1 { found = 1 } END { exit !found }' <<< "$processes"; then
     if [[ "$mode" == --auto ]]; then
       printf 'Herdr App is open. Update deferred.\n'
       exit 0
@@ -33,16 +33,26 @@ require_closed_app() {
   fi
 }
 
-if [[ "$mode" == --auto && ! -e "$app" && ! -L "$app" ]]; then
-  exit 0
-fi
-
 if [[ "$mode" == --check ]]; then
   work=$(mktemp -d "${TMPDIR:-/tmp}/herdr-update.XXXXXXXX")
 else
+  if [[ "$mode" == --auto && ! -e "$app" && ! -L "$app" && ! -d "$apps/.herdr-update/previous.app" ]]; then
+    exit 0
+  fi
   mkdir -p "$apps"
+  # Keep the lock file in place. macOS releases this lock when its last fd closes.
+  exec 9>>"$apps/.herdr-update.lock"
+  /usr/bin/perl -MFcntl=:flock -e 'open my $lock, "<&=9" or die $!; flock($lock, LOCK_EX|LOCK_NB) or exit 1' \
+    || die 'Cannot lock the update. Another Herdr update may be running.'
   work="$apps/.herdr-update"
-  mkdir "$work" || die "Cannot lock $work. Check whether another update is running."
+  [[ ! -L "$work" ]] || die "Unexpected symlink at $work."
+  if [[ -d "$work/previous.app" && ! -e "$app" && ! -L "$app" ]]; then
+    mv "$work/previous.app" "$app" || die "Recover the previous bundle from $work/previous.app."
+  fi
+  if [[ -d "$work" ]]; then
+    rm -rf -- "$work"
+  fi
+  mkdir "$work"
 fi
 cleanup() {
   if [[ -e "$work/previous.app" && ! -e "$app" ]]; then
@@ -60,6 +70,7 @@ trap 'exit 143' TERM
 tag=$(download "https://api.github.com/repos/$repo/releases/latest" | /usr/bin/jq -er '.tag_name')
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Unexpected release tag.'
 version=${tag#v}
+require_intel_ui=false
 
 if [[ "$mode" != --check ]] && [[ -e "$app" || -L "$app" ]]; then
   [[ ! -L "$app" && -x "$app/$bin" ]] || die "Unexpected bundle at $app."
@@ -71,6 +82,9 @@ if [[ "$mode" != --check ]] && [[ -e "$app" || -L "$app" ]]; then
     '($installed | split(".") | map(tonumber)) < ($offered | split(".") | map(tonumber))' > /dev/null; then
     printf 'Herdr %s is already installed. Latest published Intel build: %s.\n' "$current" "$version"
     exit 0
+  fi
+  if [[ "$(/usr/bin/plutil -extract HerdrIntelUpdates raw -o - "$app/$plist" 2>/dev/null)" == 1 ]]; then
+    require_intel_ui=true
   fi
   require_closed_app
 fi
@@ -96,6 +110,9 @@ if [[ "$mode" == --check ]]; then
   exit 0
 fi
 
+if $require_intel_ui && [[ "$(/usr/bin/plutil -extract HerdrIntelUpdates raw -o - "$candidate/$plist" 2>/dev/null)" != 1 ]]; then
+  die 'This release does not support in-app updates. Keeping the installed app.'
+fi
 require_closed_app
 if [[ -e "$app" ]]; then
   mv "$app" "$work/previous.app"

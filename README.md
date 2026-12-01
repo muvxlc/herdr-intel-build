@@ -19,22 +19,16 @@ Quit Herdr App with Command-Q before updating. Run these commands on the Intel M
 
 `herdr-update --check` downloads and verifies the latest release without installing it. The app needs [herdr-core](https://github.com/herdrdev/herdr-core) installed separately. Use `hc update` to update the core.
 
+Builds with the Intel update patch offer **Check now** in **Settings → Updates**. The app compares the Intel release with upstream. If a newer upstream version needs an Intel build, the app requests this repository's workflow using your existing GitHub CLI login. This requires `gh` and permission to run Actions in this repository. Sign in with `gh auth login` if needed. Keep Herdr open to follow the release. The app offers **Restart to update** once it verifies the package.
+
 App downloads and SHA-256 checksums are on the [Releases page](https://github.com/muvxlc/herdr-intel-build/releases). Each app archive includes the upstream license and third-party notices.
 
-## Hourly updates on your Mac
+## Removing the old hourly Mac job
 
-From this repository, install the updater as above, then load the LaunchAgent. It checks GitHub Releases at minute 53 of each hour while you're logged in. If Herdr App is open when an update is available, installation waits until a later check. LaunchAgent runs only the desktop app updater. The core has its own `hc update` command.
-
-```sh
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-install -m 644 com.muvxlc.herdr-update.plist "$HOME/Library/LaunchAgents/"
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.muvxlc.herdr-update.plist"
-launchctl kickstart "gui/$(id -u)/com.muvxlc.herdr-update"
-```
-
-Read the updater log at `~/Library/Logs/herdr-update.log`. To stop hourly checks, unload the agent and remove its plist. Manual updates still work.
+GitHub Actions owns the hourly schedule. If you installed the earlier Mac LaunchAgent, unload it and move its plist out of `LaunchAgents`. The `herdr-update` command remains available for manual use.
 
 ```sh
 launchctl bootout "gui/$(id -u)/com.muvxlc.herdr-update"
-rm "$HOME/Library/LaunchAgents/com.muvxlc.herdr-update.plist"
+mv -n "$HOME/Library/LaunchAgents/com.muvxlc.herdr-update.plist" \
+  "$HOME/Library/Preferences/com.muvxlc.herdr-update.legacy.plist"
 ```
