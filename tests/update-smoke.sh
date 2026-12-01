@@ -24,6 +24,7 @@ curl() {
         /bin/cat "$FIXTURE_DIR/Herdr-macos-x86_64.zip.sha256"
       fi ;;
     *Herdr-macos-x86_64.zip*)
+      [[ ${FIXTURE_NO_ZIP:-0} != 1 ]] || return 1
       while [[ ${1:-} != -o && $# -gt 0 ]]; do shift; done
       cp "$FIXTURE_DIR/Herdr-macos-x86_64.zip" "$2" ;;
     *) printf 'Unexpected HTTP request: %s\n' "$*" >&2; return 1 ;;
@@ -47,11 +48,16 @@ installed="$HERDR_APPLICATIONS_DIR/Herdr.app/Contents/MacOS/Herdr"
 printf '#!/bin/bash\nprintf "herdr-app 0.0.0\\n"\n' > "$FIXTURE_DIR/old-herdr"
 chmod +x "$FIXTURE_DIR/old-herdr"
 mv "$FIXTURE_DIR/old-herdr" "$installed"
+ps() { printf '%s\n' Herdr herdr; }
+export -f ps
+[[ "$(FIXTURE_NO_ZIP=1 bash ./herdr-update --auto)" == *'Update deferred.'* ]]
+[[ "$("$installed" --version)" == 'herdr-app 0.0.0' ]]
+ps() { printf '%s\n' herdr; }
 if FIXTURE_BAD_HASH=1 bash ./herdr-update; then
   printf 'Corrupt update was accepted for an existing app\n' >&2
   exit 1
 fi
 [[ "$("$installed" --version)" == 'herdr-app 0.0.0' ]]
-bash ./herdr-update
+bash ./herdr-update --auto
 [[ "$("$installed" --version)" == "$version" ]]
 printf 'Updater smoke test passed.\n'

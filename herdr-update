@@ -3,12 +3,12 @@ set -euo pipefail
 
 die() { printf 'herdr-update: %s\n' "$*" >&2; exit 1; }
 
-case "${1:-}" in
-  '') check_only=false ;;
-  --check) check_only=true ;;
-  *) die 'Usage: herdr-update [--check]' ;;
+mode=${1:-install}
+case "$mode" in
+  install|--check|--auto) ;;
+  *) die 'Usage: herdr-update [--check | --auto]' ;;
 esac
-[[ $# -le 1 ]] || die 'Usage: herdr-update [--check]'
+[[ $# -le 1 ]] || die 'Usage: herdr-update [--check | --auto]'
 [[ "$(uname -s) $(uname -m)" == 'Darwin x86_64' ]] || die 'Requires an Intel Mac.'
 
 repo=muvxlc/herdr-intel-build
@@ -20,7 +20,24 @@ plist=Contents/Info.plist
 
 download() { curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 180 --proto '=https' --proto-redir '=https' "$@"; }
 
-if $check_only; then
+# macOS reports the executable name even when started through the CLI symlink.
+require_closed_app() {
+  local processes
+  processes=$(ps -axo ucomm=) || die 'Unable to inspect running processes.'
+  if /usr/bin/grep -Fxq -- Herdr <<< "$processes"; then
+    if [[ "$mode" == --auto ]]; then
+      printf 'Herdr App is open. Update deferred.\n'
+      exit 0
+    fi
+    die 'Quit Herdr App with Command-Q, then run herdr-update again.'
+  fi
+}
+
+if [[ "$mode" == --auto && ! -e "$app" && ! -L "$app" ]]; then
+  exit 0
+fi
+
+if [[ "$mode" == --check ]]; then
   work=$(mktemp -d "${TMPDIR:-/tmp}/herdr-update.XXXXXXXX")
 else
   mkdir -p "$apps"
@@ -44,7 +61,7 @@ tag=$(download "https://api.github.com/repos/$repo/releases/latest" | /usr/bin/j
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Unexpected release tag.'
 version=${tag#v}
 
-if ! $check_only && [[ -e "$app" || -L "$app" ]]; then
+if [[ "$mode" != --check ]] && [[ -e "$app" || -L "$app" ]]; then
   [[ ! -L "$app" && -x "$app/$bin" ]] || die "Unexpected bundle at $app."
   [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/$plist")" == dev.herdr.app ]] || die "Unexpected app identifier at $app."
   current=$("$app/$bin" --version)
@@ -55,6 +72,7 @@ if ! $check_only && [[ -e "$app" || -L "$app" ]]; then
     printf 'Herdr %s is already installed. Latest published Intel build: %s.\n' "$current" "$version"
     exit 0
   fi
+  require_closed_app
 fi
 
 base="https://github.com/$repo/releases/download/$tag"
@@ -73,14 +91,12 @@ candidate="$work/unpacked/Herdr.app"
 [[ "$(/usr/bin/lipo -archs "$candidate/$bin")" == x86_64 ]] || die 'Download is not Intel x86_64.'
 [[ "$("$candidate/$bin" --version)" == "herdr-app $version" ]] || die 'App version does not match the release tag.'
 
-if $check_only; then
+if [[ "$mode" == --check ]]; then
   printf 'Verified Intel Herdr %s.\n' "$version"
   exit 0
 fi
 
-if /bin/ps -axo comm= | /usr/bin/awk -v executable="$app/$bin" '$0 == executable { found = 1 } END { exit !found }'; then
-  die 'Quit Herdr App with Command-Q, then run herdr-update again.'
-fi
+require_closed_app
 if [[ -e "$app" ]]; then
   mv "$app" "$work/previous.app"
 fi
