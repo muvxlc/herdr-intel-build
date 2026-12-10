@@ -1,21 +1,69 @@
-diff --git a/defaults/herdr.d.ts b/defaults/herdr.d.ts
-index 9f315ef..e96e657 100644
---- a/defaults/herdr.d.ts
-+++ b/defaults/herdr.d.ts
+diff --git a/api/herdr.d.ts b/api/herdr.d.ts
+index 635dcc0..619af89 100644
+--- a/api/herdr.d.ts
++++ b/api/herdr.d.ts
 @@ -388,9 +388,10 @@ export function fonts(): string[];
-  *  `checks`: anything is checked at all (not in a build from source); `checking`: looking now
-  *  (`app.check_updates` starts a look). */
+  *  `checks` indicates that a manual check is supported. `checking` indicates a check in progress.
+  *  `checked` records the last successful check in unix seconds and clears on failure. */
  export function updates(): {
--  app: { version: string; ready: string | null; updates: boolean };
-+  app: { version: string; ready: string | null; updates: boolean; check?: { checked: number | null; error: string | null }; intel?: boolean; build?: string | null };
+-  app: { version: string; available: string | null; ready: string | null; updates: boolean; downloading: boolean; error: string | null };
++  app: { version: string; available: string | null; ready: string | null; updates: boolean; downloading: boolean; error: string | null; check?: { checked: number | null; error: string | null }; intel?: boolean; build?: string | null };
    notes: { version: string; date: string; items: { headline: string; detail: string; fixed: boolean; media: { path: string; width: number; height: number }[] }[]; spotlight: boolean }[];
    core: { version: string | null; managed: string | null; ready: string | null; updating: boolean; error: string | null };
 +  core_check?: { checked: number | null; error: string | null };
+   mode: "auto" | "notify" | "off";
+   off_because: "HERDR_APP_NO_UPDATE" | null;
    checked: number | null;
-   checks: boolean;
-   checking: boolean;
+diff --git a/defaults/frame/settings/main.js b/defaults/frame/settings/main.js
+index ebc9718..ff889fd 100644
+--- a/defaults/frame/settings/main.js
++++ b/defaults/frame/settings/main.js
+@@ -993,11 +993,14 @@ export default class Settings extends View {
+     };
+     const asked = this.asked && Date.now() - this.asked < 3000;
+     const current = !a.ready && !a.available && !c.ready;
+-    const result = u.checking ? null : u.checked
++    const appCheck = a.check ?? { checked: u.checked, error: null };
++    const coreCheck = u.core_check ?? { checked: u.checked, error: null };
++    const result = u.checking ? null : appCheck.error || coreCheck.error
++      || (u.checked
+       ? `${current ? `${asked ? "✓ " : ""}Up to date. ` : ""}Checked at ${at(u.checked)}.`
+       : u.check_failed
+         ? "No successful check. Check your connection and try again."
+-        : u.mode === "off" ? "Automatic checks are off." : "Checks for updates every hour.";
++        : u.mode === "off" ? "Automatic checks are off." : "Checks for updates every hour.");
+     const check = u.checking
+       ? div().px(12).py(5).text_size(13).text_color(t.dim).child("Checking…")
+       : this.button(t, "st-check-updates", "Check now", (_e, cx) => {
+@@ -1017,6 +1020,10 @@ export default class Settings extends View {
+       app = [disabled, null];
+     } else if (!a.updates) {
+       app = ["This build updates with git.", null];
++    } else if (a.build) {
++      app = [`Herdr ${a.build} is awaiting an Intel build on GitHub. Check now requests one.`, null];
++    } else if (a.check?.error) {
++      app = [a.check.error, null];
+     } else if (a.downloading) {
+       app = [a.available ? `Downloading ${a.available}…` : "Downloading…", null];
+     } else if (a.available || a.error) {
+diff --git a/defaults/herdr.d.ts b/defaults/herdr.d.ts
+index 635dcc0..619af89 100644
+--- a/defaults/herdr.d.ts
++++ b/defaults/herdr.d.ts
+@@ -388,9 +388,10 @@ export function fonts(): string[];
+  *  `checks` indicates that a manual check is supported. `checking` indicates a check in progress.
+  *  `checked` records the last successful check in unix seconds and clears on failure. */
+ export function updates(): {
+-  app: { version: string; available: string | null; ready: string | null; updates: boolean; downloading: boolean; error: string | null };
++  app: { version: string; available: string | null; ready: string | null; updates: boolean; downloading: boolean; error: string | null; check?: { checked: number | null; error: string | null }; intel?: boolean; build?: string | null };
+   notes: { version: string; date: string; items: { headline: string; detail: string; fixed: boolean; media: { path: string; width: number; height: number }[] }[]; spotlight: boolean }[];
+   core: { version: string | null; managed: string | null; ready: string | null; updating: boolean; error: string | null };
++  core_check?: { checked: number | null; error: string | null };
+   mode: "auto" | "notify" | "off";
+   off_because: "HERDR_APP_NO_UPDATE" | null;
+   checked: number | null;
 diff --git a/scripts/install-macos b/scripts/install-macos
-index c12a1a3..636b0ea 100755
+index 4caf153..1725ae0 100755
 --- a/scripts/install-macos
 +++ b/scripts/install-macos
 @@ -34,6 +34,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -29,7 +77,7 @@ index c12a1a3..636b0ea 100755
  ln -sfn "$app/Contents/MacOS/Herdr" "$HOME/.local/bin/herdr-app"
  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 diff --git a/src/update.rs b/src/update.rs
-index c3a5f21..d80e153 100644
+index 1d9fcfc..e8a5eab 100644
 --- a/src/update.rs
 +++ b/src/update.rs
 @@ -6,9 +6,8 @@
@@ -44,9 +92,9 @@ index c3a5f21..d80e153 100644
  //!
  //! The core is checked on the same clock (`core/latest.json`): a newer core
  //! of the same generation is offered (also applied after an app update), unless
-@@ -20,6 +19,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
- use std::sync::{Condvar, Mutex};
- use std::time::Duration;
+@@ -21,6 +20,12 @@ use std::time::{Duration, Instant};
+ 
+ use crate::settings::UpdateMode;
  
 +#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 +mod intel;
@@ -57,24 +105,7 @@ index c3a5f21..d80e153 100644
  const EVERY: Duration = Duration::from_secs(60 * 60);
  /// After a failed check or download (offline, a damaged file).
  const RETRY: Duration = Duration::from_secs(30 * 60);
-@@ -92,8 +97,14 @@ pub struct CoreInfo {
- }
- 
- static CORE: Mutex<CoreInfo> = Mutex::new(CoreInfo { version: None, managed: None, ready: None, updating: false, error: None });
--/// When the last check succeeded (unix seconds); a failed check clears it.
--static CHECKED: Mutex<Option<u64>> = Mutex::new(None);
-+#[derive(Default, serde::Serialize)]
-+struct CheckResult {
-+    checked: Option<u64>,
-+    error: Option<String>,
-+}
-+
-+static APP_CHECK: Mutex<CheckResult> = Mutex::new(CheckResult { checked: None, error: None });
-+static CORE_CHECK: Mutex<CheckResult> = Mutex::new(CheckResult { checked: None, error: None });
- /// "Check now" wakes the checker early.
- static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
- /// The checker runs (a release, or pointed at a test server), and is looking right now.
-@@ -120,21 +131,33 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
+@@ -106,12 +111,18 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
  }
  
  fn checks_app() -> Option<PathBuf> {
@@ -87,165 +118,197 @@ index c3a5f21..d80e153 100644
  fn checks_core() -> bool {
 -    option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
 +    INTEL_UPDATES || option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
++}
++
++#[derive(Clone, Default, serde::Serialize)]
++struct CheckResult {
++    checked: Option<u64>,
++    error: Option<String>,
  }
+ 
+ #[derive(Default)]
+@@ -129,6 +140,8 @@ struct State {
+     applied: bool,
+     downloading: bool,
+     error: Option<String>,
++    app_check: CheckResult,
++    core_check: CheckResult,
+ }
+ 
+ #[derive(Default)]
+@@ -235,7 +248,10 @@ impl Updater {
+             if let Some(release) = state.download.take() {
+                 return Action::Download(release);
+             }
+-            if state.manual_check || (state.mode != UpdateMode::Off && (state.refresh || Instant::now() >= deadline)) {
++            if state.manual_check
++                || (INTEL_UPDATES && intel_pending() && Instant::now() >= deadline)
++                || (state.mode != UpdateMode::Off && (state.refresh || Instant::now() >= deadline))
++            {
+                 let manual = std::mem::take(&mut state.manual_check);
+                 state.refresh = false;
+                 state.checking = true;
+@@ -250,30 +266,63 @@ impl Updater {
+     }
+ 
+     fn check(&self, app: Option<&Path>, check_core_release: bool, releases: &str, manual: bool) -> Duration {
+-        let allowed = || manual || self.state.lock().unwrap().mode != UpdateMode::Off;
++        let allowed = || manual || self.state.lock().unwrap().mode != UpdateMode::Off || intel_pending();
+         let mut succeeded = true;
+-        if let Some(root) = app && allowed()
+-            && let Err(error) = self.check_app(root, releases)
+-        {
+-            tracing::warn!("update check: {error}");
+-            crate::telemetry::count("app_update_failed");
+-            succeeded = false;
++        if let Some(root) = app && allowed() {
++            let error = match self.check_app(root, releases, manual) {
++                Ok(()) => None,
++                Err(error) => {
++                    tracing::warn!("update check: {error}");
++                    crate::telemetry::count("app_update_failed");
++                    succeeded = false;
++                    Some(friendly_check_error(&error))
++                }
++            };
++            self.record_check(true, error);
+         }
+-        if check_core_release && allowed() && let Err(error) = check_core_from(releases) {
+-            tracing::warn!("core update check: {error}");
+-            succeeded = false;
++        if check_core_release && allowed() {
++            let error = match check_core_from(releases) {
++                Ok(()) => None,
++                Err(error) => {
++                    tracing::warn!("core update check: {error}");
++                    succeeded = false;
++                    Some("Couldn't check for a herdr-core update. Try again.".to_owned())
++                }
++            };
++            self.record_check(false, error);
+         }
+-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+         let mut state = self.state.lock().unwrap();
+         if manual || state.mode != UpdateMode::Off {
+-            state.checked = checked_at(succeeded, now);
+             state.check_failed = !succeeded;
++            state.checked = match (checks_app().is_some(), checks_core()) {
++                (true, true) => state.app_check.checked.zip(state.core_check.checked).map(|(a, c)| a.max(c)),
++                (true, false) => state.app_check.checked,
++                (false, true) => state.core_check.checked,
++                (false, false) => None,
++            };
+         }
+         state.checking = false;
+-        if succeeded { EVERY } else { RETRY }
++        if INTEL_UPDATES && intel_pending() { Duration::from_secs(60) }
++        else if succeeded { EVERY } else { RETRY }
+     }
+ 
+-    fn check_app(&self, root: &Path, releases: &str) -> Result<(), String> {
++    fn record_check(&self, app: bool, error: Option<String>) {
++        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
++        let result = CheckResult { checked: checked_at(error.is_none(), now), error };
++        let mut state = self.state.lock().unwrap();
++        if app { state.app_check = result; } else { state.core_check = result; }
++    }
++
++    fn check_app(&self, root: &Path, releases: &str, manual: bool) -> Result<(), String> {
++        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
++        if INTEL_UPDATES && std::env::var_os("HERDR_RELEASES_URL").is_none() {
++            let found = intel::check(root, manual)?;
++            let mut state = self.state.lock().unwrap();
++            state.ready = found;
++            state.offer = None;
++            return Ok(());
++        }
++        let _ = manual;
+         let release = latest_app(releases)?;
+         let verify = {
+             let state = self.state.lock().unwrap();
+@@ -333,21 +382,12 @@ impl Updater {
+         let _ = std::fs::remove_dir_all(&work);
+         std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+         let result = unpack(&release.url, &release.sha, &work).and_then(|unpacked| {
+-            if version_of(&unpacked).as_ref() != Some(version) {
+-                return Err(format!("the download doesn't run as {version}"));
+-            }
+             let mut state = self.state.lock().unwrap();
+             if !allowed(&state) {
+                 return Ok(());
+             }
+-            let staged = beside(root, ".new");
+-            let receipt = beside(root, ".new.json");
+-            let _ = std::fs::remove_file(&receipt);
+-            let _ = std::fs::remove_dir_all(&staged);
+             state.ready = None;
+-            std::fs::rename(&unpacked, &staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+-            // Outside the bundle: writing a receipt must not change its signature.
+-            std::fs::write(receipt, serde_json::json!({ "version": version }).to_string()).map_err(|e| e.to_string())?;
++            stage_bundle(root, &unpacked, version)?;
+             state.ready = Some(version.clone());
+             Ok(())
+         });
+@@ -358,7 +398,11 @@ impl Updater {
  
  /// For the settings screen: both programs, what's waiting, when we last looked.
  pub fn status() -> serde_json::Value {
-+    let app_check = APP_CHECK.lock().unwrap();
-+    let core_check = CORE_CHECK.lock().unwrap();
+-    let (app, mode, ready, checked, failed, checks, checking) = {
 +    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 +    let build = if INTEL_UPDATES { intel::pending_build() } else { None };
 +    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 +    let build: Option<String> = None;
++    let (app, mode, ready, checked, failed, checks, checking, core_check) = {
+         let state = UPDATER.state.lock().unwrap();
+         let app = serde_json::json!({
+             "version": env!("CARGO_PKG_VERSION"),
+@@ -367,13 +411,17 @@ pub fn status() -> serde_json::Value {
+             "downloading": state.downloading,
+             "error": state.error,
+             "updates": checks_app().is_some() && !disabled_by_env(),
++            "check": state.app_check,
++            "intel": INTEL_UPDATES,
++            "build": build,
+         });
+-        (app, state.mode, state.ready.clone(), state.checked, state.check_failed, state.checks, state.checking || state.manual_check)
++        (app, state.mode, state.ready.clone(), state.checked, state.check_failed, state.checks, state.checking || state.manual_check, state.core_check.clone())
+     };
      serde_json::json!({
--        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some() },
-+        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some(), "check": &*app_check, "intel": INTEL_UPDATES, "build": build },
-         "notes": crate::update_notes::notes(ready().as_deref()),
+         "app": app,
+         "notes": crate::update_notes::notes(ready.as_deref()),
          "core": core(),
--        "checked": *CHECKED.lock().unwrap(),
-+        "core_check": &*core_check,
-+        "checked": match (checks_app().is_some(), checks_core()) {
-+            (true, true) => app_check.checked.zip(core_check.checked).map(|(a, c)| a.max(c)),
-+            (true, false) => app_check.checked,
-+            (false, true) => core_check.checked,
-+            (false, false) => None,
-+        },
-         "checks": RUNNING.load(Ordering::Relaxed),
-         "checking": CHECKING.load(Ordering::Relaxed),
-     })
-@@ -148,10 +171,13 @@ pub fn check_now() {
-     WAKE.1.notify_all();
- }
- 
--fn sleep(d: Duration) {
-+fn wait_for_check(delay: Option<Duration>) -> bool {
-     let woken = WAKE.0.lock().unwrap();
--    let (mut woken, _) = WAKE.1.wait_timeout_while(woken, d, |w| !*w).unwrap();
--    *woken = false;
-+    let mut woken = match delay {
-+        Some(delay) => WAKE.1.wait_timeout_while(woken, delay, |w| !*w).unwrap().0,
-+        None => WAKE.1.wait_while(woken, |w| !*w).unwrap(),
-+    };
-+    std::mem::take(&mut *woken)
- }
- 
- /// Starts checking in the background: the app if it's an installed release, the core too.
-@@ -163,41 +189,58 @@ pub fn start() {
-         return;
-     }
-     RUNNING.store(true, Ordering::Relaxed);
--    CHECKING.store(true, Ordering::Relaxed);
-+    CHECKING.store(!INTEL_UPDATES, Ordering::Relaxed);
-     std::thread::spawn(move || {
--        sleep(Duration::from_secs(10));
-+        let mut requested = wait_for_check((!INTEL_UPDATES).then_some(Duration::from_secs(10)));
-         loop {
-             CHECKING.store(true, Ordering::Relaxed);
-             let mut wait = EVERY;
--            let mut succeeded = true;
-             if let Some(root) = &app {
--                match check(root) {
-+                let error = match check(root, requested) {
-                     Ok(found) => {
--                        if found.is_some() {
--                            *READY.lock().unwrap() = found;
--                        }
-+                        *READY.lock().unwrap() = found;
-+                        None
-                     }
-                     Err(e) => {
-                         tracing::warn!("update check: {e}");
-                         crate::telemetry::count("app_update_failed");
-                         wait = RETRY;
--                        succeeded = false;
-+                        Some(if e.contains("checksum mismatch") {
-+                            "The download failed its checksum check. Try again."
-+                        } else if e.starts_with("GitHub Actions") || e.starts_with("Install GitHub CLI") || e.starts_with("Intel build did not publish") {
-+                            &e
-+                        } else {
-+                            "Couldn't check for or prepare an update. Try again."
-+                        }.into())
-                     }
--                }
-+                };
-+                record_check(&APP_CHECK, error);
-             }
--            if core && let Err(e) = check_core() {
--                tracing::warn!("core update check: {e}");
--                wait = RETRY;
--                succeeded = false;
-+            if core {
-+                let error = check_core().err().map(|e| {
-+                    tracing::warn!("core update check: {e}");
-+                    wait = RETRY;
-+                    "Couldn't check for a herdr-core update. Try again.".into()
-+                });
-+                record_check(&CORE_CHECK, error);
-             }
--            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
--            *CHECKED.lock().unwrap() = checked_at(succeeded, now);
-             CHECKING.store(false, Ordering::Relaxed);
--            sleep(wait);
-+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-+            let tracking = INTEL_UPDATES && intel::pending_build().is_some();
-+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-+            let tracking = false;
-+            requested = wait_for_check(if tracking { Some(Duration::from_secs(60)) }
-+                else if INTEL_UPDATES { None }
-+                else { Some(wait) });
-         }
-     });
- }
- 
-+fn record_check(dest: &Mutex<CheckResult>, error: Option<String>) {
-+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-+    *dest.lock().unwrap() = CheckResult { checked: checked_at(error.is_none(), now), error };
-+}
-+
- fn checked_at(succeeded: bool, now: u64) -> Option<u64> {
++        "core_check": core_check,
+         "mode": mode,
+         "off_because": disabled_by_env().then_some("HERDR_APP_NO_UPDATE"),
+         "checked": checked,
+@@ -432,6 +480,49 @@ fn checked_at(succeeded: bool, now: u64) -> Option<u64> {
      succeeded.then_some(now)
  }
-@@ -262,7 +305,11 @@ pub fn update_core() {
- }
  
- /// Downloads the latest release if it's newer. Ok(Some): a version is ready.
--fn check(root: &Path) -> Result<Option<String>, String> {
-+fn check(root: &Path, _requested: bool) -> Result<Option<String>, String> {
-+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-+    if INTEL_UPDATES && std::env::var_os("HERDR_RELEASES_URL").is_none() {
-+        return intel::check(root, _requested);
++fn friendly_check_error(error: &str) -> String {
++    if error.contains("checksum mismatch") {
++        "The download failed its checksum check. Try again.".into()
++    } else if error.starts_with("GitHub Actions")
++        || error.starts_with("Install GitHub CLI")
++        || error.starts_with("Intel build did not publish")
++    {
++        error.to_owned()
++    } else {
++        "Couldn't check for or prepare an update. Try again.".into()
 +    }
-     check_from(root, &releases())
- }
- 
-@@ -280,7 +327,6 @@ fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
-     {
-         crate::update_notes::cache(&text);
-     }
--    let staged = beside(root, ".new");
-     if staged_version(root).as_deref() == Some(version) {
-         return Ok(Some(version.to_owned()));
-     }
-@@ -292,20 +338,31 @@ fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
-     let work = beside(root, ".download");
-     let _ = std::fs::remove_dir_all(&work);
-     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
--    let result = unpack(url, sha, &work).and_then(|unpacked| {
--        if version_of(&unpacked).as_deref() != Some(version) {
--            return Err(format!("the download doesn't run as {version}"));
--        }
--        let _ = std::fs::remove_file(beside(root, ".new.json"));
--        let _ = std::fs::remove_dir_all(&staged);
--        std::fs::rename(&unpacked, &staged).map_err(|e| format!("{}: {e}", staged.display()))?;
--        // Outside the bundle: writing a receipt must not change its signature.
--        std::fs::write(beside(root, ".new.json"), serde_json::json!({ "version": version }).to_string()).map_err(|e| e.to_string())
--    });
-+    let result = unpack(url, sha, &work).and_then(|unpacked| stage(root, &unpacked, version));
-     let _ = std::fs::remove_dir_all(&work);
-     result.map(|()| Some(version.to_owned()))
- }
- 
-+fn stage(root: &Path, unpacked: &Path, version: &str) -> Result<(), String> {
++}
++
++#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
++fn intel_pending() -> bool {
++    intel::pending_build().is_some()
++}
++
++#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
++fn intel_pending() -> bool {
++    false
++}
++
++fn stage_bundle(root: &Path, unpacked: &Path, version: &str) -> Result<(), String> {
 +    if version_of(unpacked).as_deref() != Some(version) {
 +        return Err(format!("the download doesn't run as {version}"));
 +    }
@@ -265,13 +328,14 @@ index c3a5f21..d80e153 100644
 +    }
 +}
 +
- /// Downloads, checks and unpacks a release into `work`; returns the app inside.
- fn unpack(url: &str, sha: &str, work: &Path) -> Result<PathBuf, String> {
-     let tarball = work.join("app.tar.gz");
-@@ -421,18 +478,36 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
+ /// Looks for a newer core of this app's generation.
+ fn check_core_from(releases: &str) -> Result<(), String> {
+     if CORE.lock().unwrap().version.is_none() { return Ok(()) }
+@@ -630,19 +721,36 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
+ /// Legacy stages without one are left for the normal checker to download again.
  fn staged_version(root: &Path) -> Option<String> {
      let staged = beside(root, ".new");
-     let receipt = beside(root, ".new.json");
+-    let receipt = beside(root, ".new.json");
 -    let version = std::fs::read(&receipt).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
 -        .and_then(|value| value["version"].as_str().map(str::to_owned));
 -    let version = version?;
@@ -290,7 +354,7 @@ index c3a5f21..d80e153 100644
 +        tracing::warn!("update: staged executable does not match its verified manifest");
 +        // The Intel checker may be publishing a new stage while the UI reads it.
 +        if !INTEL_UPDATES {
-+            let _ = std::fs::remove_file(receipt);
++            let _ = std::fs::remove_file(beside(root, ".new.json"));
 +            let _ = std::fs::remove_dir_all(staged);
 +        }
          return None;
@@ -308,10 +372,10 @@ index c3a5f21..d80e153 100644
 +    if INTEL_UPDATES { receipt_version(root) } else { staged_version(root) }
 +}
 +
- fn startup_target<'a>(running: &str, staged: Option<&'a str>, relaunched: Option<&str>) -> Option<&'a str> {
-     if relaunched.is_some() {
-         return None;
-@@ -470,7 +545,7 @@ pub fn apply_on_startup() -> bool {
+ fn verified_stage(root: &Path) -> Option<String> {
+     staged_version(root).filter(|version| newer(version, env!("CARGO_PKG_VERSION")))
+ }
+@@ -687,7 +795,7 @@ pub fn apply_on_startup() -> bool {
          return false;
      }
      let Some(root) = checks_app() else { return false };
@@ -320,16 +384,16 @@ index c3a5f21..d80e153 100644
      let Some(version) = startup_target(env!("CARGO_PKG_VERSION"), staged.as_deref(), expected.as_deref()) else { return false };
      if swap(&root).is_err() {
          return false;
-@@ -484,7 +559,7 @@ pub fn apply_on_startup() -> bool {
- /// one goes on the next start (`after_update`).
- pub fn apply() -> std::io::Result<bool> {
-     let Some(root) = root() else { return Ok(false) };
--    let staged = staged_version(&root);
-+    let staged = pending_version(&root);
-     if ready().as_deref() != staged.as_deref() || !staged.as_deref().is_some_and(|version| newer(version, env!("CARGO_PKG_VERSION"))) {
+@@ -724,7 +832,7 @@ fn apply_ready(root: &Path, state: &mut State, env_disabled: bool, apply: Apply)
+     if !allows_apply(state.mode, env_disabled, apply) || state.ready.is_none() {
          return Ok(false);
      }
-@@ -492,6 +567,28 @@ pub fn apply() -> std::io::Result<bool> {
+-    let staged = verified_stage(root);
++    let staged = pending_version(root);
+     if state.ready != staged {
+         state.ready = staged;
+         return Ok(false);
+@@ -736,6 +844,28 @@ fn apply_ready(root: &Path, state: &mut State, env_disabled: bool, apply: Apply)
  }
  
  fn swap(root: &Path) -> std::io::Result<()> {
@@ -352,75 +416,28 @@ index c3a5f21..d80e153 100644
 +        if let Err(error) = remove_if_present(std::fs::remove_file(beside(root, ".new.json"))) {
 +            tracing::warn!(%error, "update: cannot remove Intel stage receipt");
 +        }
-+        *READY.lock().unwrap() = None;
++        UPDATER.state.lock().unwrap().ready = None;
 +        return Ok(());
 +    }
      let staged = beside(root, ".new");
      let old = beside(root, ".old");
      let _ = std::fs::remove_dir_all(&old);
-@@ -547,7 +644,7 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
-     let Some(root) = root() else { return false };
-     // LaunchServices need not preserve the startup guard or an isolated home.
-     let open = if cfg!(target_os = "macos") {
--        if expected.is_some() { "exec \"$1/Contents/MacOS/Herdr\"" } else { "open \"$1\"" }
-+        if expected.is_some() || (INTEL_UPDATES && std::env::var_os("HERDR_APP_HOME").is_some()) { "exec \"$1/Contents/MacOS/Herdr\"" } else { "open \"$1\"" }
-     } else {
-         "exec \"$1/herdr-app\""
-     };
-diff --git a/defaults/frame/settings/main.js b/defaults/frame/settings/main.js
-index bc95426..c75576c 100644
---- a/defaults/frame/settings/main.js
-+++ b/defaults/frame/settings/main.js
-@@ -867,6 +867,8 @@ export default class Settings extends View {
-     };
--    const checked = u.checked ? ` Checked at ${at(u.checked)}.` : "";
--    const result = u.checking ? "Checking\u2026" : u.checked
--      ? `Up to date.${checked}`
--      : "No successful check. Check your connection and try again.";
-+    const fallback = { checked: u.checked, error: null };
-+    const appCheck = u.app.check ?? fallback;
-+    const coreCheck = u.core_check ?? fallback;
-+    const result = ({ checked, error }) => u.checking ? "Checking\u2026" : error ?? (checked
-+      ? `Up to date. Checked at ${at(checked)}.`
-+      : "No successful check. Check your connection and try again.");
-     // Pressed: "Checking\u2026" while it looks, then "Up to date" for a moment
-@@ -874,3 +876,3 @@ export default class Settings extends View {
-     const asked = this.asked && Date.now() - this.asked < 3000;
--    const check = (id) =>
-+    const check = (id, state) =>
-       !u.checks
-@@ -879,3 +881,3 @@ export default class Settings extends View {
-           ? div().px(12).py(5).text_size(13).text_color(t.dim).child("Checking\u2026")
--          : asked && u.checked && !u.checking
-+          : asked && state.checked && !state.error && !u.checking
-             ? div().px(12).py(5).text_size(13).text_color(t.ansi2).child("\u2713 Up to date")
-@@ -892,6 +894,8 @@ export default class Settings extends View {
-         ? [`${u.app.ready} is ready. Restart to switch now; it also switches when you quit.`, primary("st-app-update", "Restart to update", () => run("app.update"))]
--        : [result, check("st-check-app")];
-+        : u.app.build
-+          ? [`Herdr ${u.app.build} is awaiting an Intel build on GitHub. This window will check for the package.`, null]
-+          : [appCheck.checked || appCheck.error || u.checking || !u.app.intel ? result(appCheck) : "Check for an Intel update or request a build on GitHub.", check("st-check-app", appCheck)];
-     const c = u.core;
-     const core = c.managed
--      ? [`Managed by ${c.managed}: update it there.${c.ready ? ` ${c.ready} is available.` : ""}`, u.checks ? check("st-check-core") : null]
-+      ? [`Managed by ${c.managed}: update it there.${c.ready ? ` ${c.ready} is available.` : ""}`, u.checks ? check("st-check-core", coreCheck) : null]
-       : c.updating
-@@ -903,3 +907,3 @@ export default class Settings extends View {
-             : u.checks
--              ? [result, check("st-check-core")]
-+              ? [result(coreCheck), check("st-check-core", coreCheck)]
-               : ["Not checked: a build from source looks for no updates.", null];
-@@ -814,3 +818,3 @@
-       .child(this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()))
--      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Herdr looks for both every hour and tells you in the corner. herdr-core runs your terminals, so they keep running through its updates."));
-+      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child(u.app.intel ? "GitHub checks for Intel builds every hour. Check now requests a build when a newer version is available. Your terminals keep running through updates." : "Herdr looks for both every hour and tells you in the corner. herdr-core runs your terminals, so they keep running through its updates."));
-   }
+@@ -795,7 +925,8 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
+ #[cfg(unix)]
+ fn relaunch_expected(expected: Option<&str>) -> bool {
+     let root = root();
+-    let bundle = cfg!(target_os = "macos") && expected.is_none() && root.is_some();
++    let bundle = cfg!(target_os = "macos") && expected.is_none() && root.is_some()
++        && !(INTEL_UPDATES && std::env::var_os("HERDR_APP_HOME").is_some());
+     let target = if bundle { root } else { relaunch_exe(root, expected) };
+     let Some(target) = target else { return false };
+     let open = if bundle { r#"open "$@""# } else { r#"exec "$1""# };
 diff --git a/src/update/intel.rs b/src/update/intel.rs
 new file mode 100644
-index 0000000..ea07a28
+index 0000000..f69ede9
 --- /dev/null
 +++ b/src/update/intel.rs
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,267 @@
 +//! The unofficial Intel Mac channel published by herdr-intel-build.
 +
 +use std::fs::{self, File, OpenOptions, TryLockError};
@@ -431,7 +448,7 @@ index 0000000..ea07a28
 +use std::sync::Mutex;
 +use std::time::{Duration, Instant};
 +
-+use super::{PACKED, beside, curl_text, exe_in, newer, run, sha256, stage, staged_version};
++use super::{PACKED, beside, curl_text, exe_in, newer, run, sha256, stage_bundle, staged_version};
 +
 +const RELEASE: &str = "https://api.github.com/repos/muvxlc/herdr-intel-build/releases/latest";
 +const ASSETS: &str = "https://github.com/muvxlc/herdr-intel-build/releases/download";
@@ -458,6 +475,20 @@ index 0000000..ea07a28
 +pub(super) fn check(root: &Path, requested: bool) -> Result<Option<String>, String> {
 +    let release: Release = serde_json::from_str(&curl_text(RELEASE)?).map_err(|e| e.to_string())?;
 +    let version = version(&release.tag_name)?;
++    if !newer(version, env!("CARGO_PKG_VERSION")) && BUILD.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
++        if !requested {
++            return Ok(None);
++        }
++        let upstream: Upstream = serde_json::from_str(&curl_text(UPSTREAM)?).map_err(|e| e.to_string())?;
++        let tag = format!("v{}", upstream.version);
++        let wanted = self::version(&tag)?;
++        if !newer(wanted, version) || !newer(wanted, env!("CARGO_PKG_VERSION")) {
++            return Ok(None);
++        }
++        request_build()?;
++        *BUILD.lock().unwrap_or_else(|e| e.into_inner()) = Some((wanted.to_owned(), Instant::now()));
++        return Ok(None);
++    }
 +    let waiting = {
 +        let mut build = BUILD.lock().unwrap_or_else(|e| e.into_inner());
 +        if let Some((wanted, started)) = build.as_ref() {
@@ -470,7 +501,7 @@ index 0000000..ea07a28
 +        }
 +        build.is_some()
 +    };
-+    if requested && !waiting {
++    if requested && !waiting && !newer(version, env!("CARGO_PKG_VERSION")) {
 +        let upstream: Upstream = serde_json::from_str(&curl_text(UPSTREAM)?).map_err(|e| e.to_string())?;
 +        let tag = format!("v{}", upstream.version);
 +        let wanted = self::version(&tag)?;
@@ -581,7 +612,7 @@ index 0000000..ea07a28
 +    run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(archive).arg(work))?;
 +    let app = work.join(PACKED);
 +    validate_bundle(&app)?;
-+    stage(root, &app, version)
++    stage_bundle(root, &app, version)
 +}
 +
 +pub(super) fn validate_bundle(app: &Path) -> Result<(), String> {
