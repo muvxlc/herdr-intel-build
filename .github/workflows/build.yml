@@ -44,21 +44,32 @@ jobs:
     timeout-minutes: 60
     env:
       UPSTREAM_TAG: ${{ needs.discover.outputs.tag }}
+      UPSTREAM_REPO: https://github.com/herdrdev/herdr-app.git
     outputs:
       source_sha: ${{ steps.pins.outputs.source_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: publisher
-          persist-credentials: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: herdrdev/herdr-app
-          ref: refs/tags/${{ needs.discover.outputs.tag }}
+          repository: muvxlc/herdr-app-intel
+          ref: intel
           path: upstream
+          fetch-depth: 0
           submodules: recursive
           persist-credentials: false
+
+      - name: Merge the upstream release into the Intel branch
+        shell: bash
+        working-directory: upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_REPO"
+          git fetch --no-tags upstream "refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
+          if ! git merge --no-edit "refs/tags/$UPSTREAM_TAG"; then
+            echo "::error::Merge conflict between the Intel branch and $UPSTREAM_TAG. Resolve it in muvxlc/herdr-app-intel."
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
 
       - id: pins
         name: Read Rust and Zig versions from the selected tag
@@ -71,7 +82,7 @@ jobs:
           zig=$(awk '/^  ZIG_VERSION: / {print $2}' .github/workflows/release.yml)
           [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$zig" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          printf 'rust=%s\nzig=%s\nsource_sha=%s\n' "$rust" "$zig" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\nzig=%s\nsource_sha=%s\n' "$rust" "$zig" "$(git rev-parse "refs/tags/$UPSTREAM_TAG^{commit}")" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -85,7 +96,6 @@ jobs:
         working-directory: upstream
         run: |
           [[ "$(uname -m)" == x86_64 ]]
-          git apply "$GITHUB_WORKSPACE/publisher/patches/herdr-intel-updates.patch"
           export CARGO_TARGET_DIR="$PWD/target"
           export HERDR_INTEL_UPDATES=1
           unset HERDR_APP_RELEASE
